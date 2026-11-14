@@ -19,6 +19,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
+    "pandas>=2.0",
 ]
 solana = [
     "solders>=0.21",
@@ -32,6 +33,9 @@ bagbot = "bagbot.cli:app"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"bagbot.gui" = ["static/*.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

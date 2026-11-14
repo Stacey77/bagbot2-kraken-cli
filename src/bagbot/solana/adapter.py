@@ -91,13 +91,15 @@ class SolanaAdapter:
         """Transfer lamports to ``to_address``; returns the tx signature."""
         if lamports <= 0:
             raise ValueError("lamports must be positive")
+        # Load the keypair first: it raises a helpful SolanaError when the
+        # optional 'solders' extra is missing, before the imports below.
+        keypair = self._load_keypair()
         from solders.message import Message  # type: ignore
         from solders.pubkey import Pubkey  # type: ignore
         from solders.system_program import TransferParams, transfer  # type: ignore
         from solders.transaction import Transaction  # type: ignore
         from solders.hash import Hash  # type: ignore
 
-        keypair = self._load_keypair()
         blockhash = Hash.from_string(self.get_latest_blockhash())
         ix = transfer(TransferParams(
             from_pubkey=keypair.pubkey(),

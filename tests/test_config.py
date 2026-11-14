@@ -33,7 +33,7 @@ def test_base_url_default_and_override():
 def test_parse_bool_variants():
     for truthy in ("1", "true", "TRUE", "yes", "on"):
         assert parse_bool(truthy, False) is True
-    for falsy in ("0", "false", "no", "off", ""):
+    for falsy in ("0", "false", "no", "off"):
         assert parse_bool(falsy, True) is False
     assert parse_bool(None, True) is True
     assert parse_bool(None, False) is False

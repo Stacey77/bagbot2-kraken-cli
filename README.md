@@ -67,6 +67,10 @@ bagbot solbalance <SOLANA_ADDRESS>     # SOL balance via JSON-RPC
 bagbot gui --port 8080                 # local web dashboard
 ```
 
+Paper (dry-run) orders are saved to `.bagbot.paper_orders.json` in the
+current folder (gitignored), so `buy` -> `orders` -> `cancel` work across
+separate commands. Use `--paper-store <file>` to keep them elsewhere.
+
 ### Dashboard alert rules
 
 Create `.bagbot.alerts.json` (gitignored; see `.bagbot.alerts.example.json`)
@@ -86,9 +90,15 @@ Dry-run is the default everywhere. To place **real** orders you must do both:
 1. Set `BAGBOT_DRY_RUN=false` in your environment or `.env`
 2. Pass `--live` on the command line, e.g. `bagbot --live buy XBTUSD 0.01`
 
-Live orders ask for interactive confirmation before submission. If `--live`
-is passed while `BAGBOT_DRY_RUN` is still true, the bot stays in dry-run and
-warns you.
+Live orders ask for interactive confirmation before submission, in the CLI
+and in the dashboard. If `--live` is passed while `BAGBOT_DRY_RUN` is still
+true, the bot stays in dry-run and warns you. `BAGBOT_DRY_RUN` must be one of
+`true/false/yes/no/on/off/1/0`; anything else (e.g. a typo) is an error and
+nothing runs.
+
+The dashboard API is locked to the page it serves: every request needs a
+per-launch session token and a `localhost`/`127.0.0.1` Host header, so other
+websites open in your browser cannot read balances or place orders.
 
 ## Development
 

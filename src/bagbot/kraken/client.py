@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import threading
 import time
 import urllib.parse
 
@@ -54,6 +55,12 @@ class KrakenClient:
         self.api_secret = api_secret
         self.base_url = base_url.rstrip("/")
         self._http = http_client or httpx.Client(timeout=timeout)
+        # Kraken rejects a nonce that is not strictly greater than the last one
+        # seen for the key. The dashboard shares one client across HTTP
+        # threads, so nonce generation *and* the request itself are
+        # serialized: a later nonce can never reach Kraken first.
+        self._private_lock = threading.Lock()
+        self._last_nonce = 0
 
     def close(self) -> None:
         self._http.close()
@@ -61,14 +68,21 @@ class KrakenClient:
     # ------------------------------------------------------------------
     # Low-level helpers
     # ------------------------------------------------------------------
-    @staticmethod
-    def _nonce() -> str:
-        return str(int(time.time() * 1000))
+    def _nonce(self) -> str:
+        """Return a strictly increasing microsecond nonce (thread-safe via caller lock)."""
+        nonce = max(time.time_ns() // 1_000, self._last_nonce + 1)
+        self._last_nonce = nonce
+        return str(nonce)
 
     @staticmethod
     def _handle(resp: httpx.Response) -> dict:
-        resp.raise_for_status()
-        payload = resp.json()
+        try:
+            resp.raise_for_status()
+            payload = resp.json()
+        except httpx.HTTPStatusError as exc:
+            raise KrakenError(f"HTTP {exc.response.status_code} from Kraken") from exc
+        except ValueError as exc:
+            raise KrakenError("Kraken returned an invalid (non-JSON) response") from exc
         errors = payload.get("error") or []
         if errors:
             raise KrakenError("; ".join(str(e) for e in errors))
@@ -76,7 +90,11 @@ class KrakenClient:
 
     def _public(self, method: str, params: dict | None = None) -> dict:
         url = f"{self.base_url}/0/public/{method}"
-        return self._handle(self._http.get(url, params=params or {}))
+        try:
+            resp = self._http.get(url, params=params or {})
+        except httpx.HTTPError as exc:
+            raise KrakenError(f"network error calling {method}: {exc}") from exc
+        return self._handle(resp)
 
     def _private(self, method: str, params: dict | None = None) -> dict:
         if not self.api_key or not self.api_secret:
@@ -85,12 +103,17 @@ class KrakenClient:
                 "(set KRAKEN_API_KEY / KRAKEN_API_SECRET)."
             )
         urlpath = f"/0/private/{method}"
-        data = {"nonce": self._nonce(), **(params or {})}
-        headers = {
-            "API-Key": self.api_key,
-            "API-Sign": sign_request(urlpath, data, self.api_secret),
-        }
-        return self._handle(self._http.post(f"{self.base_url}{urlpath}", data=data, headers=headers))
+        with self._private_lock:
+            data = {"nonce": self._nonce(), **(params or {})}
+            headers = {
+                "API-Key": self.api_key,
+                "API-Sign": sign_request(urlpath, data, self.api_secret),
+            }
+            try:
+                resp = self._http.post(f"{self.base_url}{urlpath}", data=data, headers=headers)
+            except httpx.HTTPError as exc:
+                raise KrakenError(f"network error calling {method}: {exc}") from exc
+        return self._handle(resp)
 
     # ------------------------------------------------------------------
     # Public market data

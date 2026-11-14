@@ -50,6 +50,7 @@
   <span id="mode" class="badge dry">&hellip;</span>
   <span class="muted" id="uptime"></span>
 </header>
+<div id="stale" class="alert warning" style="display:none"></div>
 <div class="grid">
   <div class="card">
     <h2>Market Data</h2>
@@ -72,7 +73,7 @@
     <h2>Place Order</h2>
     <form id="order-form">
       <select id="o-side"><option value="buy">buy</option><option value="sell">sell</option></select>
-      <input id="o-pair" placeholder="pair" value="XBTUSD" size="8">
+      <input id="o-pair" placeholder="pair" value="" size="8">
       <input id="o-vol" placeholder="volume" size="8" required>
       <input id="o-price" placeholder="limit price (opt)" size="12">
       <button type="submit" class="buy-btn" id="o-submit">Submit</button>
@@ -93,7 +94,27 @@
   </div>
 </div>
 <script>
-async function j(path, opts) { const r = await fetch(path, opts); return r.json(); }
+// Injected by the bagbot server at page load; required on every API call.
+const TOKEN = "__BAGBOT_TOKEN__";
+const DEFAULT_PAIR = "__BAGBOT_PAIR__";
+let lastCandles = [];
+let isLive = false;
+
+function esc(v) {
+  return String(v ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+}
+
+async function j(path, opts = {}) {
+  const headers = Object.assign({"X-Bagbot-Token": TOKEN}, opts.headers || {});
+  const r = await fetch(path, Object.assign({}, opts, {headers}));
+  return r.json();
+}
+
+function setStale(msg) {
+  const el = document.getElementById("stale");
+  el.textContent = msg || "";
+  el.style.display = msg ? "block" : "none";
+}
 
 function drawCandles(candles) {
   const c = document.getElementById("chart"), ctx = c.getContext("2d");
@@ -114,55 +135,89 @@ function drawCandles(candles) {
   });
 }
 
+// Fold the newest streamed/polled prices into the current (last) candle so
+// the chart moves between the 60s REST candle refreshes.
+function applyLivePrices(prices) {
+  if (!lastCandles.length || !prices || !prices.length) return;
+  const k = lastCandles[lastCandles.length - 1];
+  const p = prices[prices.length - 1];
+  k.close = p;
+  k.high = Math.max(k.high, ...prices.slice(-20));
+  k.low = Math.min(k.low, ...prices.slice(-20));
+  drawCandles(lastCandles);
+}
+
 async function refresh() {
   try {
     const s = await j("/api/status");
+    isLive = !s.dry_run;
     const m = document.getElementById("mode");
     m.textContent = s.mode.toUpperCase(); m.className = "badge " + (s.dry_run ? "dry" : "live");
     document.getElementById("uptime").textContent = "uptime " + s.uptime_seconds + "s";
 
     const mk = await j("/api/market");
     if (!mk.error) {
+      setStale("");
       document.getElementById("last").textContent = mk.last.toLocaleString();
       document.getElementById("pair").textContent = mk.pair;
       document.getElementById("bid").textContent = mk.bid;
       document.getElementById("ask").textContent = mk.ask;
       document.getElementById("vol").textContent = mk.volume_24h;
+    } else {
+      setStale("Market data is stale: " + mk.error + " (as of " + new Date().toLocaleTimeString() + ")");
     }
+
+    const pr = await j("/api/prices");
+    applyLivePrices(pr.prices);
 
     const pf = await j("/api/portfolio");
     const bal = Object.entries(pf.balances || {});
     document.getElementById("portfolio").innerHTML =
-      (bal.length ? "<table>" + bal.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("") + "</table>" : "")
-      + (pf.note ? `<div class="muted">${pf.note}</div>` : "");
+      (bal.length ? "<table>" + bal.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join("") + "</table>" : "")
+      + (pf.note ? `<div class="muted">${esc(pf.note)}</div>` : "");
 
     const od = await j("/api/orders");
-    const entries = Object.entries(od || {});
-    document.getElementById("orders").innerHTML = entries.length
-      ? "<table><tr><th>txid</th><th>side</th><th>vol</th><th>type</th></tr>" +
-        entries.map(([id, o]) => `<tr><td>${id}</td><td class="${o.type}">${o.type || ""}</td><td>${o.vol || ""}</td><td>${o.ordertype || ""}</td></tr>`).join("") + "</table>"
-      : '<span class="muted">no open orders</span>';
+    const ordersEl = document.getElementById("orders");
+    if (od && od.error) {
+      ordersEl.innerHTML = `<span class="neg">${esc(od.error)}</span>`;
+    } else {
+      const entries = Object.entries(od || {});
+      ordersEl.innerHTML = entries.length
+        ? "<table><tr><th>txid</th><th>pair</th><th>side</th><th>vol</th><th>type</th><th>price</th></tr>" +
+          entries.map(([id, o]) => {
+            const side = o.type === "sell" ? "sell" : "buy";
+            return `<tr><td>${esc(id)}</td><td>${esc(o.pair)}</td><td class="${side}">${esc(o.type)}</td>` +
+                   `<td>${esc(o.vol)}</td><td>${esc(o.ordertype)}</td><td>${esc(o.price ?? "market")}</td></tr>`;
+          }).join("") + "</table>"
+        : '<span class="muted">no open orders</span>';
+    }
 
     const al = await j("/api/alerts");
     document.getElementById("alerts").innerHTML =
-      al.map(a => `<div class="alert ${a.level}">${a.text}</div>`).join("");
-  } catch (e) { /* server unreachable - keep last state */ }
+      al.map(a => `<div class="alert ${a.level === "warning" ? "warning" : "info"}">${esc(a.text)}</div>`).join("");
+  } catch (e) {
+    setStale("Dashboard server unreachable - figures below may be out of date (" + new Date().toLocaleTimeString() + ")");
+  }
 }
 
 async function refreshSlow() {
   try {
     const o = await j("/api/ohlc?interval=60");
-    if (o.candles) drawCandles(o.candles);
+    if (o.candles) { lastCandles = o.candles; drawCandles(lastCandles); }
     const p = await j("/api/performance");
     if (!p.error) {
       const cls = p.return_pct >= 0 ? "pos" : "neg";
       document.getElementById("perf").innerHTML =
         `<table><tr><th>Return</th><th>Max DD</th><th>Trades</th><th>Win rate</th></tr>` +
-        `<tr><td class="${cls}">${p.return_pct}%</td><td class="neg">${p.max_drawdown_pct}%</td>` +
-        `<td>${p.trades}</td><td>${p.win_rate === null ? "?" : (p.win_rate * 100).toFixed(0) + "%"}</td></tr></table>`;
+        `<tr><td class="${cls}">${esc(p.return_pct)}%</td><td class="neg">${esc(p.max_drawdown_pct)}%</td>` +
+        `<td>${esc(p.trades)}</td><td>${p.win_rate === null ? "?" : (p.win_rate * 100).toFixed(0) + "%"}</td></tr></table>`;
+    } else {
+      document.getElementById("perf").textContent = "unavailable: " + p.error;
     }
-  } catch (e) { /* ignore */ }
+  } catch (e) { /* refresh() reports connectivity problems */ }
 }
+
+document.getElementById("o-pair").value = DEFAULT_PAIR;
 
 document.getElementById("order-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
@@ -171,16 +226,25 @@ document.getElementById("order-form").addEventListener("submit", async (ev) => {
   btn.className = side === "buy" ? "buy-btn" : "sell-btn";
   const body = {
     side,
-    pair: document.getElementById("o-pair").value,
+    pair: document.getElementById("o-pair").value || DEFAULT_PAIR,
     volume: parseFloat(document.getElementById("o-vol").value),
     price: document.getElementById("o-price").value || null,
   };
-  const res = await j("/api/order", {
-    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
-  });
+  if (isLive) {
+    const what = `${side.toUpperCase()} ${body.volume} ${body.pair}` + (body.price ? ` @ ${body.price}` : " at MARKET");
+    if (!window.confirm(`Place a REAL ${what} order on Kraken?`)) return;
+    body.confirm = true;
+  }
   const el = document.getElementById("order-result");
-  el.textContent = res.error ? ("Error: " + res.error) : `${res.txid}: ${res.description}`;
-  el.className = res.error ? "neg" : "pos";
+  try {
+    const res = await j("/api/order", {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
+    });
+    el.textContent = res.error ? ("Error: " + res.error) : `${res.txid}: ${res.description}`;
+    el.className = res.error ? "neg" : "pos";
+  } catch (e) {
+    el.textContent = "Error: dashboard server unreachable"; el.className = "neg";
+  }
   refresh();
 });
 

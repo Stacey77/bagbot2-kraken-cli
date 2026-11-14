@@ -26,3 +26,7 @@ htmlcov/
 
 # Local alert rules (may contain strategy preferences)
 .bagbot.alerts.json
+
+# bagbot local state (paper trades)
+.bagbot.paper_orders.json
+.bagbot.paper_orders.json.tmp

@@ -13,7 +13,7 @@ import typer
 
 from bagbot.config import Settings, load_settings
 from bagbot.kraken.client import KrakenClient, KrakenError
-from bagbot.trading.engine import TradingEngine
+from bagbot.trading.engine import DEFAULT_PAPER_STORE, TradingEngine
 
 app = typer.Typer(
     name="bagbot",
@@ -24,8 +24,12 @@ app = typer.Typer(
 
 class _State:
     def __init__(self) -> None:
-        self.settings: Settings = load_settings(env_file=None)
+        try:
+            self.settings: Settings = load_settings(env_file=None)
+        except ValueError:
+            self.settings = Settings()  # main() reports the bad value
         self.dry_run: bool = True
+        self.paper_store: str | None = DEFAULT_PAPER_STORE
         self._engine: TradingEngine | None = None
 
     def engine(self) -> TradingEngine:
@@ -35,7 +39,9 @@ class _State:
                 api_secret=self.settings.api_secret,
                 base_url=self.settings.base_url,
             )
-            self._engine = TradingEngine(client, dry_run=self.dry_run)
+            self._engine = TradingEngine(
+                client, dry_run=self.dry_run, paper_store=self.paper_store,
+            )
         return self._engine
 
 
@@ -71,9 +77,18 @@ def main(
         False, "--live", help="Disable dry-run and place REAL orders (requires BAGBOT_DRY_RUN=false)."
     ),
     env_file: str = typer.Option(".env", "--env-file", help="Path to a .env config file."),
+    paper_store: str = typer.Option(
+        DEFAULT_PAPER_STORE, "--paper-store",
+        help="JSON file that keeps dry-run (paper) orders between commands.",
+    ),
 ) -> None:
-    settings = load_settings(env_file=env_file)
+    try:
+        settings = load_settings(env_file=env_file)
+    except ValueError as exc:
+        typer.secho(f"Error: invalid configuration: {exc}", err=True, fg=typer.colors.RED)
+        raise typer.Exit(code=2)
     _STATE.settings = settings
+    _STATE.paper_store = paper_store or None
     _STATE.dry_run = settings.dry_run or not live
     _STATE._engine = None
     if live and settings.dry_run:
@@ -100,7 +115,7 @@ def watch(
     pair: str = typer.Argument(..., help="Market pair, e.g. XBT/USD"),
 ) -> None:
     """Stream live ticker updates via WebSocket (Ctrl+C to stop)."""
-    from bagbot.kraken.ws import stream_ticker_sync
+    from bagbot.kraken.ws import KrakenWSError, stream_ticker_sync
 
     def _print(t) -> None:
         typer.echo(f"{t.pair}  last={t.last}  bid={t.bid}  ask={t.ask}  vol24h={t.volume_24h}")
@@ -109,6 +124,12 @@ def watch(
         stream_ticker_sync([pair], _print)
     except KeyboardInterrupt:
         typer.echo("stopped")
+    except KrakenWSError as exc:
+        typer.secho(f"Error: {exc}", err=True, fg=typer.colors.RED)
+        raise typer.Exit(code=1)
+    except OSError as exc:
+        typer.secho(f"Error: WebSocket connection failed: {exc}", err=True, fg=typer.colors.RED)
+        raise typer.Exit(code=1)
 
 
 @app.command()
@@ -200,6 +221,9 @@ def backtest(
     """Backtest a strategy on historical candles (Kraken crypto or Yahoo stocks)."""
     from bagbot.strategy import Candle, create_strategy, run_backtest
 
+    if cash <= 0:
+        typer.secho("Error: --cash must be positive", err=True, fg=typer.colors.RED)
+        raise typer.Exit(code=1)
     params: dict = {"sma": {"fast": fast, "slow": slow},
                     "meanrev": {"lookback": lookback, "num_std": num_std},
                     "momentum": {"lookback": lookback, "threshold": threshold}}
@@ -231,7 +255,11 @@ def backtest(
         typer.secho(f"Error: no candle data for {pair} from {source}", err=True, fg=typer.colors.RED)
         raise typer.Exit(code=1)
 
-    result = run_backtest(strat, candles, cash)
+    try:
+        result = run_backtest(strat, candles, cash)
+    except ValueError as exc:
+        typer.secho(f"Error: {exc}", err=True, fg=typer.colors.RED)
+        raise typer.Exit(code=1)
     summary = {
         "source": source,
         "symbol": pair,

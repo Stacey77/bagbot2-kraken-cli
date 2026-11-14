@@ -46,6 +46,24 @@ def parse_ticker_message(message: str | dict) -> Ticker | None:
     )
 
 
+class KrakenWSError(Exception):
+    """Raised when Kraken rejects a WebSocket request (e.g. unknown symbol)."""
+
+
+def subscription_error(message: str | dict) -> str | None:
+    """Return the error text of a rejected request frame, else ``None``.
+
+    Kraken WS v2 answers a bad subscribe with
+    ``{"method": "subscribe", "success": false, "error": "..."}``; such
+    frames have no ticker ``channel``, so they must be checked separately or
+    the stream would silently wait forever on heartbeats.
+    """
+    msg = json.loads(message) if isinstance(message, str) else message
+    if not isinstance(msg, dict) or msg.get("success") is not False:
+        return None
+    return str(msg.get("error") or f"{msg.get('method', 'request')} rejected")
+
+
 class KrakenWSClient:
     """Async WebSocket client for Kraken public market data (WS API v2)."""
 
@@ -70,6 +88,9 @@ class KrakenWSClient:
             async for raw in ws:
                 if stop is not None and stop.is_set():
                     break
+                error = subscription_error(raw)
+                if error is not None:
+                    raise KrakenWSError(f"Kraken rejected subscription for {symbols}: {error}")
                 ticker = parse_ticker_message(raw)
                 if ticker is not None:
                     on_ticker(ticker)

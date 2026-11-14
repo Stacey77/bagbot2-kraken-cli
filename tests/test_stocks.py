@@ -1,4 +1,6 @@
-import pandas as pd
+import pytest
+
+pd = pytest.importorskip("pandas")
 
 from bagbot.stocks import YahooFeed, extract_ticker_frame, frame_to_candles
 

@@ -3,12 +3,21 @@
 Stdlib-only HTTP server (no extra dependencies) serving a dark trading
 dashboard plus a small JSON API backed by the trading engine. Data-provider
 functions are separated from the HTTP layer so they can be tested offline.
+
+Security model: the API exposes balances and can place orders, so every
+``/api/`` request must carry the per-launch session token (embedded only in
+the page this server serves) and a ``Host`` header naming this server. That
+blocks other websites open in the same browser - including DNS-rebinding
+attacks - from reading account data or submitting trades. Live orders also
+require an explicit ``confirm: true`` from the user.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
+import secrets
 import threading
 import time
 from collections import deque
@@ -23,6 +32,17 @@ from bagbot.trading.engine import TradingEngine
 
 STATIC_DIR = Path(__file__).parent / "static"
 ALERTS_FILE = ".bagbot.alerts.json"
+TOKEN_HEADER = "X-Bagbot-Token"
+_TOKEN_PLACEHOLDER = "__BAGBOT_TOKEN__"
+_PAIR_PLACEHOLDER = "__BAGBOT_PAIR__"
+
+
+def allowed_hosts_for(host: str, port: int) -> set[str]:
+    """Host header values that legitimately address a server on host:port."""
+    names = {"127.0.0.1", "localhost", "[::1]", host}
+    if host in ("0.0.0.0", "::"):
+        names.add("0.0.0.0")
+    return {n.lower() for n in names} | {f"{n}:{port}".lower() for n in names}
 
 
 @dataclass(frozen=True)
@@ -106,13 +126,22 @@ class DashboardData:
     started_at: float = field(default_factory=time.time)
     alert_rules: list[AlertRule] = field(default_factory=load_alert_rules)
     price_buffer: PriceBuffer = field(default_factory=PriceBuffer)
+    token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
 
     def status(self) -> dict:
         return {
             "mode": "dry-run" if self.engine.dry_run else "live",
             "dry_run": self.engine.dry_run,
+            "pair": self.default_pair,
             "uptime_seconds": int(time.time() - self.started_at),
         }
+
+    def render_index(self) -> bytes:
+        """Return the dashboard page with the session token and pair injected."""
+        html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        html = html.replace(_TOKEN_PLACEHOLDER, json.dumps(self.token)[1:-1])
+        html = html.replace(_PAIR_PLACEHOLDER, json.dumps(self.default_pair)[1:-1])
+        return html.encode("utf-8")
 
     def portfolio(self) -> dict:
         if self.engine.dry_run or not self.engine.client.api_key:
@@ -186,8 +215,15 @@ class DashboardData:
         }
 
     def place_order(self, side: str, pair: str, volume: float,
-                    price: float | None = None) -> dict:
+                    price: float | None = None, confirmed: bool = False) -> dict:
         order_type = "limit" if price is not None else "market"
+        if not self.engine.dry_run and not confirmed:
+            # Same safety as the CLI's buy/sell prompt: never send a real
+            # order without an explicit confirmation from the user.
+            return {
+                "error": f"live {side} order for {volume} {pair} requires confirmation",
+                "confirm_required": True,
+            }
         try:
             result = self.engine.place_order(pair, side, volume, order_type, price)
         except (KrakenError, ValueError) as exc:
@@ -211,23 +247,66 @@ class DashboardData:
         return alerts
 
 
-def make_handler(data: DashboardData):
+def make_handler(data: DashboardData, allowed_hosts: set[str] | None = None):
+    """Build the request handler.
+
+    ``allowed_hosts`` restricts accepted ``Host`` headers (see
+    :func:`allowed_hosts_for`); ``None`` skips the Host check (tests only).
+    The session-token check on ``/api/`` routes is always enforced.
+    """
+
     class Handler(BaseHTTPRequestHandler):
+        def _common_headers(self) -> None:
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cache-Control", "no-store")
+
         def _send_json(self, obj, status: int = 200) -> None:
             body = json.dumps(obj).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            self._common_headers()
             self.end_headers()
             self.wfile.write(body)
 
-        def _send_file(self, path: Path) -> None:
-            body = path.read_bytes()
+        def _send_index(self) -> None:
+            try:
+                body = data.render_index()
+            except OSError:
+                self._send_json({"error": "dashboard page missing from installation"}, status=500)
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                "style-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
+            )
+            self._common_headers()
             self.end_headers()
             self.wfile.write(body)
+
+        def _host_ok(self) -> bool:
+            if allowed_hosts is None:
+                return True
+            return (self.headers.get("Host") or "").strip().lower() in allowed_hosts
+
+        def _token_ok(self) -> bool:
+            supplied = self.headers.get(TOKEN_HEADER) or ""
+            return hmac.compare_digest(supplied.encode(), data.token.encode())
+
+        def _guard(self, path: str) -> bool:
+            """Return True if the request may proceed; otherwise respond 403."""
+            if not self._host_ok():
+                self._send_json({"error": "forbidden host"}, status=403)
+                return False
+            if path.startswith("/api/") and not self._token_ok():
+                self._send_json({"error": "missing or invalid session token"}, status=403)
+                return False
+            return True
 
         def _body_json(self) -> dict:
             length = int(self.headers.get("Content-Length") or 0)
@@ -242,8 +321,10 @@ def make_handler(data: DashboardData):
             parsed = urlparse(self.path)
             query = parse_qs(parsed.query)
             pair = (query.get("pair") or [None])[0]
+            if not self._guard(parsed.path):
+                return
             if parsed.path in ("/", "/index.html"):
-                self._send_file(STATIC_DIR / "index.html")
+                self._send_index()
             elif parsed.path == "/api/status":
                 self._send_json(data.status())
             elif parsed.path == "/api/portfolio":
@@ -257,7 +338,11 @@ def make_handler(data: DashboardData):
             elif parsed.path == "/api/prices":
                 self._send_json(data.prices())
             elif parsed.path == "/api/ohlc":
-                interval = int((query.get("interval") or ["60"])[0])
+                try:
+                    interval = int((query.get("interval") or ["60"])[0])
+                except ValueError:
+                    self._send_json({"error": "interval must be an integer"}, status=400)
+                    return
                 self._send_json(data.ohlc(pair, interval))
             elif parsed.path == "/api/performance":
                 strategy = (query.get("strategy") or ["sma"])[0]
@@ -267,14 +352,24 @@ def make_handler(data: DashboardData):
 
         def do_POST(self) -> None:  # noqa: N802 (stdlib naming)
             parsed = urlparse(self.path)
+            if not self._guard(parsed.path):
+                return
             if parsed.path == "/api/order":
+                ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                if ctype != "application/json":
+                    self._send_json({"error": "Content-Type must be application/json"}, status=415)
+                    return
                 body = self._body_json()
+                if not isinstance(body, dict):
+                    self._send_json({"error": "invalid order: body must be a JSON object"}, status=400)
+                    return
                 try:
                     result = data.place_order(
                         side=str(body["side"]),
                         pair=str(body.get("pair") or data.default_pair),
                         volume=float(body["volume"]),
                         price=None if body.get("price") in (None, "") else float(body["price"]),
+                        confirmed=body.get("confirm") is True,
                     )
                 except (KeyError, TypeError, ValueError) as exc:
                     self._send_json({"error": f"invalid order: {exc}"}, status=400)
@@ -292,7 +387,7 @@ def make_handler(data: DashboardData):
 def serve(data: DashboardData, host: str = "127.0.0.1", port: int = 8080) -> None:
     """Run the dashboard server (blocking). Starts the WS price feed if possible."""
     data.price_buffer.start_ws(data.default_pair)
-    server = ThreadingHTTPServer((host, port), make_handler(data))
+    server = ThreadingHTTPServer((host, port), make_handler(data, allowed_hosts_for(host, port)))
     try:
         server.serve_forever()
     except KeyboardInterrupt:
